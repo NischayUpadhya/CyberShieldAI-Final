@@ -33,32 +33,36 @@ interface LiveMonitorPayload {
   defense_execution?: string;
   defense_enabled?: boolean;
   automatic_defense_enabled?: boolean;
-  flows?: any[];
-  [key: string]: any;
+  flows?: unknown[];
+  [key: string]: unknown;
 }
 
-function getFlows(payload: unknown): any[] {
+/** Type guard: checks that a value is a plain, non-null object. */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function getFlows(payload: unknown): unknown[] {
   if (Array.isArray(payload)) return payload;
 
-  if (!payload || typeof payload !== "object") return [];
+  if (!isRecord(payload)) return [];
 
-  const record = payload as Record<string, unknown>;
   for (const key of ["flows", "items", "results", "data"]) {
-    if (Array.isArray(record[key])) return record[key] as any[];
+    const maybe = payload[key];
+    if (Array.isArray(maybe)) return maybe;
   }
 
   return [];
 }
 
-function getValue(object: any, keys: string[], fallback: any = null): any {
+function getValue(object: unknown, keys: string[], fallback: unknown = null): unknown {
+  if (!isRecord(object)) return fallback;
   for (const key of keys) {
-    const value = object?.[key];
-
+    const value = object[key];
     if (value !== undefined && value !== null && value !== "") {
       return value;
     }
   }
-
   return fallback;
 }
 
@@ -75,14 +79,14 @@ function formatTime(value: unknown): string {
     : date.toLocaleTimeString();
 }
 
+function explainPendingReason(flow: unknown): string {
+  if (!isRecord(flow)) return "Prediction is not available yet.";
 
-
-
-function explainPendingReason(flow: any): string {
   const protocol = String(flow.protocol ?? "UNKNOWN").toUpperCase();
 
-  const missing = Array.isArray(flow.missing_features)
-    ? flow.missing_features.map(String)
+  const missingRaw = flow.missing_features;
+  const missing: string[] = Array.isArray(missingRaw)
+    ? missingRaw.map(String)
     : [];
 
   if (protocol === "OTHER") {
@@ -90,17 +94,17 @@ function explainPendingReason(flow: any): string {
   }
 
   if (missing.length === 0) {
-    return (
-      flow.feature_extraction_reason ||
-      "Prediction is not available yet."
-    );
+    const reason = flow.feature_extraction_reason;
+    return typeof reason === "string" && reason
+      ? reason
+      : "Prediction is not available yet.";
   }
 
-  const hasWindowFeatures = missing.some((feature: string) =>
+  const hasWindowFeatures = missing.some((feature) =>
     /Init_Win_bytes_(forward|backward)/i.test(feature)
   );
 
-  const hasActivityFeatures = missing.some((feature: string) =>
+  const hasActivityFeatures = missing.some((feature) =>
     /Active Min|Active Mean/i.test(feature)
   );
 
@@ -118,33 +122,36 @@ function explainPendingReason(flow: any): string {
     reasons.push("Activity measurements are unavailable");
   }
 
-  const otherMissing = missing.filter((feature: string) =>
-    !/Init_Win_bytes_(forward|backward)|Active Min|Active Mean/i.test(feature)
+  const otherMissing = missing.filter(
+    (feature) =>
+      !/Init_Win_bytes_(forward|backward)|Active Min|Active Mean/i.test(feature)
   );
 
   if (otherMissing.length > 0) {
     reasons.push(`Missing: ${otherMissing.join(", ")}`);
   }
 
+  const fallbackReason = flow.feature_extraction_reason;
   return (
     reasons.join("; ") ||
-    flow.feature_extraction_reason ||
-    "Prediction is not available yet."
+    (typeof fallbackReason === "string" && fallbackReason
+      ? fallbackReason
+      : "Prediction is not available yet.")
   );
 }
 
-function normalizeFlow(flow: any): LiveFlow {
-  const prediction =
-    flow?.prediction && typeof flow.prediction === "object"
-      ? flow.prediction
-      : {};
+function normalizeFlow(flow: unknown): LiveFlow {
+  const flowRecord = isRecord(flow) ? flow : {};
+  const prediction = isRecord(flowRecord.prediction)
+    ? flowRecord.prediction
+    : {};
 
   const label = getValue(flow, [
     "predicted_class",
     "prediction_label",
     "label",
     "class_name",
-   ], getValue(prediction, [
+  ], getValue(prediction, [
     "attack_name",
     "predicted_class",
     "label",
@@ -153,15 +160,14 @@ function normalizeFlow(flow: any): LiveFlow {
     "name",
   ], null));
 
-    const confidenceValue =
+  const confidenceRaw =
     prediction.confidence ??
     prediction.probability ??
-    flow.confidence ??
-    flow.prediction_confidence ??
+    flowRecord.confidence ??
+    flowRecord.prediction_confidence ??
     null;
 
-  let confidence =
-    confidenceValue === null ? null : Number(confidenceValue);
+  let confidence = confidenceRaw === null ? null : Number(confidenceRaw);
 
   if (confidence !== null && Number.isFinite(confidence)) {
     if (confidence > 1 && confidence <= 100) confidence /= 100;
@@ -169,8 +175,6 @@ function normalizeFlow(flow: any): LiveFlow {
   } else {
     confidence = null;
   }
-
-
 
   const source = getValue(flow, [
     "src_ip",
@@ -204,7 +208,6 @@ function normalizeFlow(flow: any): LiveFlow {
 
   const isBenign = /benign|normal/i.test(predictedClass);
   const isPending = /pending|unknown|awaiting|none/i.test(predictedClass);
-
 
   return {
     id: String(
@@ -497,8 +500,8 @@ export default function LiveMonitoring() {
                   </td>
                   <td className="px-4 py-4 text-sm text-gray-600">
                     {flow.isPending
-                    ?flow.pendingReason
-                     :"Prediction available"}
+                      ? flow.pendingReason
+                      : "Prediction available"}
                   </td>
                 </tr>
               ))}

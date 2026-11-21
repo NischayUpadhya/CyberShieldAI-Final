@@ -29,6 +29,7 @@ interface MetricCardProps {
 }
 
 interface LiveMonitorPayload {
+  running?: boolean;
   capture_mode?: string;
   defense_execution?: string;
   defense_enabled?: boolean;
@@ -350,7 +351,7 @@ export default function LiveMonitoring() {
         <div className="rounded-xl border bg-white p-6 shadow-sm">
           <div className="flex items-center justify-between">
             <p className="text-sm font-medium text-gray-500">
-              Backend Status
+              Backend API Status
             </p>
             <span
               className={`h-3 w-3 rounded-full ${
@@ -365,6 +366,9 @@ export default function LiveMonitoring() {
 
           <p className="mt-3 text-2xl font-bold text-black">
             {error ? "Disconnected" : loading ? "Connecting..." : "Connected"}
+          </p>
+          <p className="mt-2 text-sm text-gray-500">
+            Monitoring Engine: {payload?.running ? "Running" : "Stopped"}
           </p>
 
           <p

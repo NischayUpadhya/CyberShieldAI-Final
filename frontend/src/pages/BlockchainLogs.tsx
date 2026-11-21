@@ -280,11 +280,13 @@ export default function BlockchainLogs() {
                       </td>
 
                       <td className="px-4 py-4 text-black">
-                        {record.event?.attack_type || "Genesis"}
+                        {record.event?.attack_type || "Genesis"}{record.event?.attack_type === "AUDIT_TEST_EVENT_PHASE_4" && (
+  <span className="ml-2 text-xs font-medium text-blue-600 bg-blue-100 px-2 py-0.5 rounded">Audit/Test Event</span>
+)}
                       </td>
 
                       <td className="px-4 py-4 font-mono text-sm text-gray-600">
-                        {record.event?.source_ip || "-"}
+                        {record.event?.source_ip && record.event.source_ip !== "string" ? record.event.source_ip : "N/A"}
                       </td>
 
                       <td className="px-4 py-4 text-black">

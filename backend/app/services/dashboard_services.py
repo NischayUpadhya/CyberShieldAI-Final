@@ -179,7 +179,20 @@ def get_dashboard_data() -> dict:
     for block in reversed(genuine_attacks):
         event = block.get("event") or {}
         raw_ts = block.get("timestamp") or event.get("timestamp") or ""
-        ppo_action = str(event.get("ppo_action") or "MONITOR").strip().upper() or "MONITOR"
+
+        event_origin = str(event.get("event_origin") or "").strip()
+
+        if event_origin == "live_monitor":
+            ppo_action = "N/A"
+            status = "XGBoost Detected"
+        else:
+            ppo_action = (
+                str(event.get("ppo_action") or "MONITOR")
+                .strip()
+                .upper()
+                or "MONITOR"
+            )
+            status = ppo_action
 
         recent_activity.append({
             "id": block.get("index", len(recent_activity) + 1),
@@ -187,9 +200,10 @@ def get_dashboard_data() -> dict:
             "severity": str(event.get("severity") or "Low"),
             "source": str(event.get("source_ip") or "-"),
             "ppo_action": ppo_action,
-            "status": ppo_action,
+            "status": status,
             "timestamp": _format_timestamp(str(raw_ts)),
         })
+
 
     return {
         # Top-level keys for backward compatibility

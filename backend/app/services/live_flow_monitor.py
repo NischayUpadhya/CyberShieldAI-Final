@@ -8,16 +8,20 @@ Safety: this module does not block packets or execute automated defense.
 """
 
 import os
+from copy import deepcopy
+from uuid import uuid4
 from pathlib import Path
 from threading import Lock
 from time import time
 from collections import deque
-
 from scapy.all import IP, TCP, UDP, IFACES, AsyncSniffer
 
 from .live_feature_extractor import extract_live_features
 from .xgboost_service import xgboost_service
 
+from blockchain.event import SecurityEvent
+from blockchain.service import blockchain_service
+from app.routes.xgboost import determine_severity
 VIRTUAL_KEYWORDS = [
     "virtual", "vmware", "virtualbox", "hyper-v", "vethernet",
     "wan miniport", "loopback", "bluetooth", "wi-fi direct", "wifi direct", "teredo"
@@ -146,7 +150,9 @@ MAX_STORED_SAMPLES_PER_FLOW = 10000
 class LiveFlowMonitor:
     def __init__(self):
         self._lock = Lock()
+        self._finalization_lock = Lock()
         self._flows = {}
+        self._pending_finalizations = deque()
         self._running = False
         self._started_at = None
         self._last_error = None
@@ -189,6 +195,7 @@ class LiveFlowMonitor:
     @staticmethod
     def _new_flow(source, destination, protocol, now):
         return {
+            "flow_id": uuid4().hex,
             "source_ip": source[0],
             "destination_ip": destination[0],
             "source_port": source[1],
@@ -248,8 +255,13 @@ class LiveFlowMonitor:
         with self._lock:
             if key not in self._flows:
                 if len(self._flows) >= MAX_FLOWS:
-                    oldest = min(self._flows, key=lambda k: self._flows[k]["last_seen"])
-                    del self._flows[oldest]
+                    oldest = min(
+                       self._flows,
+                       key=lambda k: self._flows[k]["last_seen"]
+                    )
+
+                    evicted_flow = self._flows.pop(oldest)
+                    self._pending_finalizations.append(evicted_flow)
                 if TCP in packet and (tcp_flags & 0x02) and (tcp_flags & 0x10):
                     # Observed a TCP SYN-ACK as the first packet for this flow:
                     # Orient flow so destination is the client/initiator (forward endpoint)
@@ -356,36 +368,58 @@ class LiveFlowMonitor:
             return {"status": "error", "error": str(sn_err), "capture_mode": "passive"}
         return {"status": "started", "interface": self._active_interface_name, "device": device, "capture_mode": "passive"}
 
+
     def stop(self):
-        """Request capture stop and clean up resources.
-        Returns a dict with status `stop_requested`.
-        """
+        """Stop packet capture and finalize remaining network flows."""
         with self._lock:
             self._running = False
             sniffer = self._sniffer
             legacy_thread = self._thread
+
         if sniffer:
             try:
                 sniffer.stop()
                 sniffer.join(timeout=5)
             except Exception as e:
                 with self._lock:
-                    self._last_error = f"SnifferStopError: {type(e).__name__}: {e}"
+                    self._last_error = (
+                        f"SnifferStopError: {type(e).__name__}: {e}"
+                    )
             finally:
                 if self._sniffer_terminated(sniffer):
                     with self._lock:
                         if self._sniffer is sniffer:
                             self._sniffer = None
+
         if legacy_thread:
             if getattr(legacy_thread, "is_alive", lambda: False)():
                 try:
                     legacy_thread.join(timeout=5)
-                except Exception:
-                    pass
+                except Exception as e:
+                    with self._lock:
+                        self._last_error = (
+                            f"LegacyThreadStopError: {type(e).__name__}: {e}"
+                        )
+
             if not getattr(legacy_thread, "is_alive", lambda: False)():
                 with self._lock:
                     if self._thread is legacy_thread:
                         self._thread = None
+
+        # Move all remaining active flows into the finalization queue.
+        with self._lock:
+            for flow in self._flows.values():
+                self._pending_finalizations.append(flow)
+
+            self._flows.clear()
+
+        # Process queued flows, including blockchain recording.
+        try:
+            self.get_flows()
+        except Exception as e:
+            with self._lock:
+                self._last_error = f"Shutdown finalization failed: {e}"
+
         return {"status": "stop_requested"}
 
     def status(self):
@@ -442,111 +476,267 @@ class LiveFlowMonitor:
         periods.append(min(max(previous - period_start, 0.0), ACTIVE_TIMEOUT_SECONDS))
         return min(periods), sum(periods) / len(periods)
 
-    def get_flows(self):
-        now = time()
-        with self._lock:
-            expired = [k for k, f in self._flows.items() if now - f["last_seen"] > IDLE_TIMEOUT_SECONDS]
-            for k in expired:
-                del self._flows[k]
-            results = []
-            for flow in self._flows.values():
-                actual_duration = max(flow["last_seen"] - flow["first_seen"], 0.0)
-                if actual_duration > 0:
-                    packet_rate = flow["packets"] / actual_duration
-                    byte_rate = flow["bytes"] / actual_duration
-                    backward_rate = flow["backward_packets"] / actual_duration
-                else:
-                    packet_rate = byte_rate = backward_rate = 0.0
-                lengths = list(flow["packet_lengths"])
-                fwd_lengths = list(flow["forward_packet_lengths"])
-                bwd_lengths = list(flow["backward_packet_lengths"])
-                iats = list(flow["inter_arrival_seconds"])
-                fwd_iats = list(flow["forward_iats"])
-                bwd_iats = list(flow["backward_iats"])
-                total_packets = flow["forward_packets"] + flow["backward_packets"]
-                total_bytes = flow["forward_bytes"] + flow["backward_bytes"]
-                active_min, active_mean = self._activity_metrics(flow["packet_timestamps"])
-                mean_length = self._mean(lengths)
-                mean_bwd_length = self._mean(bwd_lengths)
-                mean_fwd_length = self._mean(fwd_lengths)
-                result = {
-                    "source_ip": flow["source_ip"],
-                    "destination_ip": flow["destination_ip"],
-                    "protocol": flow["protocol"],
-                    "source_port": flow["source_port"],
-                    "destination_port": flow["destination_port"],
-                    "packets": flow["packets"],
-                    "bytes": flow["bytes"],
-                    "forward_packets": flow["forward_packets"],
-                    "backward_packets": flow["backward_packets"],
-                    "forward_bytes": flow["forward_bytes"],
-                    "backward_bytes": flow["backward_bytes"],
-                    "duration_seconds": actual_duration,
-                    "packets_per_second": packet_rate,
-                    "bytes_per_second": byte_rate,
-                    "backward_packets_per_second": backward_rate,
-                    "mean_packet_length": mean_length,
-                    "min_packet_length": self._minimum(lengths),
-                    "max_packet_length": self._maximum(lengths),
-                    "packet_length_variance": (sum((x - mean_length) ** 2 for x in lengths) / len(lengths)) if lengths else 0.0,
-                    "flow_iat_mean_seconds": self._mean(iats),
-                    "flow_iat_std_seconds": self._std(iats),
-                    "flow_iat_min_seconds": self._minimum(iats),
-                    "flow_iat_max_seconds": self._maximum(iats),
-                    "forward_iat_mean_seconds": self._mean(fwd_iats),
-                    "forward_iat_std_seconds": self._std(fwd_iats),
-                    "forward_iat_min_seconds": self._minimum(fwd_iats),
-                    "forward_iat_max_seconds": self._maximum(fwd_iats),
-                    "backward_iat_mean_seconds": self._mean(bwd_iats),
-                    "backward_iat_min_seconds": self._minimum(bwd_iats),
-                    "backward_iat_max_seconds": self._maximum(bwd_iats),
-                    "backward_iat_total_seconds": sum(bwd_iats),
-                    "forward_mean_packet_length": mean_fwd_length,
-                    "backward_mean_packet_length": mean_bwd_length,
-                    "forward_min_packet_length": self._minimum(fwd_lengths),
-                    "forward_max_packet_length": self._maximum(fwd_lengths),
-                    "backward_min_packet_length": self._minimum(bwd_lengths),
-                    "backward_max_packet_length": self._maximum(bwd_lengths),
-                    "forward_header_length_total": sum(flow["forward_header_lengths"]),
-                    "backward_header_length_total": sum(flow["backward_header_lengths"]),
-                    "forward_data_packet_count": flow["forward_data_packets"],
-                    "psh_flag_count": flow["psh_flag_count"],
-                    "ack_flag_count": flow["ack_flag_count"],
-                    "syn_flag_count": flow["syn_flag_count"],
-                    "fin_flag_count": flow["fin_flag_count"],
-                    "rst_flag_count": flow["rst_flag_count"],
-                    "fwd_bwd_packet_ratio": (flow["forward_packets"] / flow["backward_packets"]) if flow["backward_packets"] else 0.0,
-                    "fwd_bwd_byte_ratio": (flow["forward_bytes"] / flow["backward_bytes"]) if flow["backward_bytes"] else 0.0,
-                    "fwd_bwd_avg_packet_length_ratio": (mean_fwd_length / mean_bwd_length) if mean_bwd_length else 0.0,
-                    "forward_packet_percentage": (flow["forward_packets"] / total_packets) if total_packets else 0.0,
-                    "forward_byte_percentage": (flow["forward_bytes"] / total_bytes) if total_bytes else 0.0,
-                    "initial_window_forward": flow["forward_initial_window"],
-                    "initial_window_backward": flow["backward_initial_window"],
-                    "active_min_seconds": active_min,
-                    "active_mean_seconds": active_mean,
-                    "feature_extraction_ready": False,
-                    "feature_extraction_reason": None,
-                    "missing_features": [],
-                    "prediction": None,
+    def _build_flow_result(self, flow):
+        """Build flow statistics and run XGBoost prediction."""
+
+        actual_duration = max(
+            flow["last_seen"] - flow["first_seen"], 0.0
+        )
+
+        if actual_duration > 0:
+            packet_rate = flow["packets"] / actual_duration
+            byte_rate = flow["bytes"] / actual_duration
+            backward_rate = flow["backward_packets"] / actual_duration
+        else:
+            packet_rate = byte_rate = backward_rate = 0.0
+
+        lengths = list(flow["packet_lengths"])
+        fwd_lengths = list(flow["forward_packet_lengths"])
+        bwd_lengths = list(flow["backward_packet_lengths"])
+        iats = list(flow["inter_arrival_seconds"])
+        fwd_iats = list(flow["forward_iats"])
+        bwd_iats = list(flow["backward_iats"])
+
+        total_packets = flow["forward_packets"] + flow["backward_packets"]
+        total_bytes = flow["forward_bytes"] + flow["backward_bytes"]
+
+        active_min, active_mean = self._activity_metrics(
+            flow["packet_timestamps"]
+        )
+
+        mean_length = self._mean(lengths)
+        mean_bwd_length = self._mean(bwd_lengths)
+        mean_fwd_length = self._mean(fwd_lengths)
+
+        result = {
+            "flow_id": flow["flow_id"],
+            "source_ip": flow["source_ip"],
+            "destination_ip": flow["destination_ip"],
+            "protocol": flow["protocol"],
+            "source_port": flow["source_port"],
+            "destination_port": flow["destination_port"],
+            "packets": flow["packets"],
+            "bytes": flow["bytes"],
+            "forward_packets": flow["forward_packets"],
+            "backward_packets": flow["backward_packets"],
+            "forward_bytes": flow["forward_bytes"],
+            "backward_bytes": flow["backward_bytes"],
+            "duration_seconds": actual_duration,
+            "packets_per_second": packet_rate,
+            "bytes_per_second": byte_rate,
+            "backward_packets_per_second": backward_rate,
+            "mean_packet_length": mean_length,
+            "min_packet_length": self._minimum(lengths),
+            "max_packet_length": self._maximum(lengths),
+            "packet_length_variance": (
+                sum((x - mean_length) ** 2 for x in lengths) / len(lengths)
+                if lengths else 0.0
+            ),
+            "flow_iat_mean_seconds": self._mean(iats),
+            "flow_iat_std_seconds": self._std(iats),
+            "flow_iat_min_seconds": self._minimum(iats),
+            "flow_iat_max_seconds": self._maximum(iats),
+            "forward_iat_mean_seconds": self._mean(fwd_iats),
+            "forward_iat_std_seconds": self._std(fwd_iats),
+            "forward_iat_min_seconds": self._minimum(fwd_iats),
+            "forward_iat_max_seconds": self._maximum(fwd_iats),
+            "backward_iat_mean_seconds": self._mean(bwd_iats),
+            "backward_iat_min_seconds": self._minimum(bwd_iats),
+            "backward_iat_max_seconds": self._maximum(bwd_iats),
+            "backward_iat_total_seconds": sum(bwd_iats),
+            "forward_mean_packet_length": mean_fwd_length,
+            "backward_mean_packet_length": mean_bwd_length,
+            "forward_min_packet_length": self._minimum(fwd_lengths),
+            "forward_max_packet_length": self._maximum(fwd_lengths),
+            "backward_min_packet_length": self._minimum(bwd_lengths),
+            "backward_max_packet_length": self._maximum(bwd_lengths),
+            "forward_header_length_total": sum(flow["forward_header_lengths"]),
+            "backward_header_length_total": sum(flow["backward_header_lengths"]),
+            "forward_data_packet_count": flow["forward_data_packets"],
+            "psh_flag_count": flow["psh_flag_count"],
+            "ack_flag_count": flow["ack_flag_count"],
+            "syn_flag_count": flow["syn_flag_count"],
+            "fin_flag_count": flow["fin_flag_count"],
+            "rst_flag_count": flow["rst_flag_count"],
+            "fwd_bwd_packet_ratio": (
+                flow["forward_packets"] / flow["backward_packets"]
+                if flow["backward_packets"] else 0.0
+            ),
+            "fwd_bwd_byte_ratio": (
+                flow["forward_bytes"] / flow["backward_bytes"]
+                if flow["backward_bytes"] else 0.0
+            ),
+            "fwd_bwd_avg_packet_length_ratio": (
+                mean_fwd_length / mean_bwd_length
+                if mean_bwd_length else 0.0
+            ),
+            "forward_packet_percentage": (
+                flow["forward_packets"] / total_packets
+                if total_packets else 0.0
+            ),
+            "forward_byte_percentage": (
+                flow["forward_bytes"] / total_bytes
+                if total_bytes else 0.0
+            ),
+            "initial_window_forward": flow["forward_initial_window"],
+            "initial_window_backward": flow["backward_initial_window"],
+            "active_min_seconds": active_min,
+            "active_mean_seconds": active_mean,
+            "feature_extraction_ready": False,
+            "feature_extraction_reason": None,
+            "missing_features": [],
+            "prediction": None,
+        }
+
+        extracted = extract_live_features(result)
+        result["feature_extraction_ready"] = bool(extracted.get("ready"))
+
+        if not extracted.get("ready"):
+            result["feature_extraction_reason"] = extracted.get("reason")
+            result["missing_features"] = extracted.get(
+                "missing_features", []
+            )
+        else:
+            try:
+                prediction = xgboost_service.predict(extracted["features"])
+                predicted_class = prediction.get("predicted_class")
+
+                result["prediction"] = {
+                    **prediction,
+                    "source_ip": result["source_ip"],
+                    "status": (
+                        "Monitoring"
+                        if predicted_class == 0
+                        else "Potential Threat"
+                    ),
+                    "mode": "passive_live_flow",
                 }
-                extracted = extract_live_features(result)
-                result["feature_extraction_ready"] = bool(extracted.get("ready"))
-                if not extracted.get("ready"):
-                    result["feature_extraction_reason"] = extracted.get("reason")
-                    result["missing_features"] = extracted.get("missing_features", [])
-                else:
-                    try:
-                        prediction = xgboost_service.predict(extracted["features"])
-                        predicted_class = prediction.get("predicted_class")
-                        result["prediction"] = {
-                            **prediction,
-                            "source_ip": result["source_ip"],
-                            "status": ("Monitoring" if predicted_class == 0 else "Potential Threat"),
-                            "mode": "passive_live_flow",
-                        }
-                    except Exception as err:
-                        result["feature_extraction_reason"] = f"Model prediction failed: {type(err).__name__}: {err}"
-                results.append(result)
+
+            except Exception as err:
+                result["feature_extraction_reason"] = (
+                    f"Model prediction failed: "
+                    f"{type(err).__name__}: {err}"
+                )
+
+        return result
+
+
+    def get_flows(self):
+        """Return active flows and safely finalize expired flows."""
+        now = time()
+
+        # Prevent concurrent requests from finalizing the same flow.
+        with self._finalization_lock:
+
+            # Take independent snapshots so packet capture can continue safely.
+            with self._lock:
+                expired_keys = [
+                    key
+                    for key, flow in self._flows.items()
+                    if now - flow["last_seen"] > IDLE_TIMEOUT_SECONDS
+                ]
+
+                for key in expired_keys:
+                    expired_flow = self._flows.pop(key)
+                    self._pending_finalizations.append(expired_flow)
+
+                pending_snapshot = deepcopy(
+                    list(self._pending_finalizations)
+                )
+                active_snapshots = deepcopy(
+                    list(self._flows.values())
+                )
+
+            pending_ids = {
+                flow["flow_id"] for flow in pending_snapshot
+            }
+            failed_ids = set()
+
+            # Process completed flows.
+            for flow in pending_snapshot:
+                flow_id = flow["flow_id"]
+
+                try:
+                    result = self._build_flow_result(flow)
+                except Exception as err:
+                    failed_ids.add(flow_id)
+                    with self._lock:
+                        self._last_error = (
+                            f"Flow finalization failed: {err}"
+                        )
+                    continue
+
+                prediction = result.get("prediction")
+
+                # Incomplete flows are not recorded because they have
+                # not received a successful XGBoost classification.
+                if not prediction:
+                    if result.get("feature_extraction_ready"):
+                        # Features were ready, so retain this flow
+                        # in case prediction can succeed on retry.
+                        failed_ids.add(flow_id)
+                    continue
+
+                try:
+                    attack_name = prediction["attack_name"]
+                    confidence = float(prediction["confidence"])
+
+                    security_event = SecurityEvent(
+                        attack_type=attack_name,
+                        source_ip=result["source_ip"],
+                        severity=determine_severity(
+                            attack_name, confidence
+                        ),
+                        xgboost_confidence=confidence,
+                        ppo_action=None,
+                        flow_id=flow_id,
+                        event_origin="live_monitor",
+                        destination_ip=result["destination_ip"],
+                        source_port=result["source_port"],
+                        destination_port=result["destination_port"],
+                        protocol=result["protocol"],
+                        packets=result["packets"],
+                        bytes=result["bytes"],
+                        duration_seconds=result["duration_seconds"],
+                    )
+
+                    blockchain_service.record_event(security_event)
+
+                except Exception as err:
+                    failed_ids.add(flow_id)
+                    with self._lock:
+                        self._last_error = (
+                            f"Blockchain recording failed: {err}"
+                        )
+
+            # Remove successfully processed flows from the pending queue.
+            # Preserve flows added to the queue while processing was underway.
+            with self._lock:
+                remaining = deque(
+                    queued_flow
+                    for queued_flow in self._pending_finalizations
+                    if queued_flow["flow_id"] not in pending_ids
+                )
+
+                # Keep failed flows for a later retry.
+                for flow in pending_snapshot:
+                    if flow["flow_id"] in failed_ids:
+                        remaining.append(flow)
+
+                self._pending_finalizations = remaining
+
+            # Return active flows with their live XGBoost predictions.
+            results = []
+
+            for flow in active_snapshots:
+                try:
+                    results.append(self._build_flow_result(flow))
+                except Exception as err:
+                    with self._lock:
+                        self._last_error = (
+                            f"Active flow processing failed: {err}"
+                        )
+
             return results
 
 # Global monitor instance

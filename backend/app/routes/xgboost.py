@@ -32,9 +32,10 @@ class XGBoostPredictionResponse(BaseModel):
     source_ip: str
 
 
+
 def determine_severity(attack_name: str, confidence: float) -> str:
     """
-    Determine threat severity from attack type and model confidence.
+    Determine severity using the actual XGBoost model class labels.
     """
 
     if attack_name == "Benign":
@@ -44,13 +45,18 @@ def determine_severity(attack_name: str, confidence: float) -> str:
         "DDoS",
         "Infiltration",
         "Heartbleed",
-        "SQL Injection"
+        "Web Attack - Sql Injection",
     }
 
     high_attacks = {
-        "DoS",
-        "Bot Attack",
-        "Brute Force"
+        "Bot",
+        "DoS GoldenEye",
+        "DoS Hulk",
+        "DoS Slowhttptest",
+        "DoS slowloris",
+        "FTP-Patator",
+        "SSH-Patator",
+        "Web Attack - Brute Force",
     }
 
     if attack_name in critical_attacks:

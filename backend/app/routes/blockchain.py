@@ -1,26 +1,23 @@
+
 """
 CyberShield AI - Blockchain API Routes
 
-Provides API endpoints for:
-- Recording security events
-- Retrieving blockchain records
-- Verifying blockchain integrity
-- Checking blockchain status
+Provides endpoints for recording security events,
+retrieving blockchain records, verifying integrity,
+and checking blockchain status.
 """
 
 from fastapi import APIRouter
 
 from app.models.blockchain import BlockchainEventRequest
 from blockchain.event import SecurityEvent
-from blockchain.service import BlockchainService
+from blockchain.service import blockchain_service
 
 
 router = APIRouter(
     prefix="/api/blockchain",
     tags=["Blockchain"]
 )
-
-blockchain_service = BlockchainService()
 
 
 @router.post("/record")
@@ -41,14 +38,12 @@ def record_event(event: BlockchainEventRequest):
 @router.get("/records")
 def get_records():
     """Return all blockchain records."""
-
     return blockchain_service.get_records()
 
 
 @router.get("/verify")
 def verify_blockchain():
     """Verify blockchain integrity."""
-
     return {
         "valid": blockchain_service.verify_chain()
     }
@@ -57,5 +52,4 @@ def verify_blockchain():
 @router.get("/status")
 def blockchain_status():
     """Return blockchain network status."""
-
     return blockchain_service.get_status()
